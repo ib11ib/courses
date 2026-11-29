@@ -31,6 +31,7 @@ log = logging.getLogger("mkdocs.hooks.obsidian")
 SKIP_DIRS = {"assets", "downloads", "stylesheets", "javascripts", "images", "overrides"}
 COURSE_FILE = "_course.yml"
 HIDDEN_EXT = {".base", ".canvas"}  # служебные файлы Obsidian: в архив кладём, на сайт нет
+_IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp")
 
 heading_slug = _pymdownx_slugify(case="lower")
 
@@ -102,17 +103,20 @@ COUNT_WORDS = {
     "lesson": ("lesson", "lessons", "lessons"),
     "project": ("project", "projects", "projects"),
 }
-START_WORDS = ("старт", "start", "readme", "index", "о курсе", "оглавление")
+START_WORDS = ("старт", "начало", "start", "readme", "index", "о курсе", "оглавление")
 
 COURSES: dict[str, dict] = {}   # slug папки -> данные курса
 PAGES: dict[str, dict] = {}     # src_uri .md -> данные страницы
 NAMES: dict[str, list[str]] = {}  # имя заметки (lower) -> [src_uri]
+ASSETS: dict[str, str] = {}       # имя картинки (lower) -> путь от docs/
 
 
-def _group_for(stem: str, meta: dict) -> str:
+def _group_for(stem: str, meta: dict, subdir: str = "") -> str:
     for key in ("module", "модуль", "раздел", "section", "part", "часть"):
         if meta.get(key):
             return str(meta[key]).strip()
+    if subdir:  # заметка лежит во вложенной папке — группа по имени папки
+        return subdir
     if re.match(r"^\d", stem):
         return "Введение"
     word = re.match(r"^(\w+)\s+\d", stem)
@@ -131,20 +135,35 @@ def _group_rank(name: str, custom: list[str]):
     return (1, GROUP_ORDER.index("Модули"), natural_key(name))
 
 
+def _walk_md(full: str) -> list[str]:
+    """Все .md файлы курса, включая вложенные папки (пути относительно папки курса)."""
+    out = []
+    for root, dirs, fnames in os.walk(full):
+        dirs[:] = [d for d in dirs if not d.startswith((".", "_"))]
+        for fn in fnames:
+            if fn.endswith(".md"):
+                out.append(os.path.relpath(os.path.join(root, fn), full).replace(os.sep, "/"))
+    # сначала файлы в корне курса, потом папки; внутри — «естественный» порядок
+    return sorted(out, key=lambda r: ("/" in r, natural_key(r)))
+
+
 def discover(docs_dir: str):
     COURSES.clear()
     PAGES.clear()
     NAMES.clear()
+    ASSETS.clear()
     for folder in sorted(os.listdir(docs_dir), key=natural_key):
         full = os.path.join(docs_dir, folder)
         if not os.path.isdir(full) or folder.startswith((".", "_")) or folder.lower() in SKIP_DIRS:
             continue
-        md_files = sorted(
-            (f for f in os.listdir(full) if f.endswith(".md")),
-            key=natural_key,
-        )
+        md_files = _walk_md(full)
         if not md_files:
             continue
+        for root, _dirs, fnames in os.walk(full):
+            for fn in fnames:
+                if fn.lower().endswith(_IMG_EXT):
+                    rel = os.path.relpath(os.path.join(root, fn), docs_dir).replace(os.sep, "/")
+                    ASSETS.setdefault(fn.lower(), rel)
 
         cfg = {}
         cfg_path = os.path.join(full, COURSE_FILE)
@@ -152,12 +171,17 @@ def discover(docs_dir: str):
             with open(cfg_path, encoding="utf-8") as fh:
                 cfg = yaml.safe_load(fh) or {}
 
-        stems = [f[:-3] for f in md_files]
-        start = cfg.get("start")
-        if start and start.removesuffix(".md") in stems:
-            start = start.removesuffix(".md")
-        else:
-            start = next((s for s in stems if any(w in s.lower() for w in START_WORDS)), stems[0])
+        rels = [r[:-3] for r in md_files]  # без .md
+        start = str(cfg.get("start") or "").removesuffix(".md")
+        if start not in rels:
+            by_stem = [r for r in rels if posixpath.basename(r) == start]
+            if start and by_stem:
+                start = by_stem[0]
+            else:
+                start = next(
+                    (r for r in rels if "/" not in r and any(w in r.lower() for w in START_WORDS)),
+                    next((r for r in rels if "/" not in r), rels[0]),
+                )
 
         cslug = slugify(folder)
         course = {
@@ -169,14 +193,17 @@ def discover(docs_dir: str):
             "icon": cfg.get("icon", "material/book-open-page-variant-outline"),
             "order": cfg.get("order", 100),
             "sections": cfg.get("sections", []),
+            "stats": cfg.get("stats", ""),
             "start": start,
             "pages": [],
         }
         used_slugs = set()
-        for stem in stems:
-            src = f"{folder}/{stem}.md"
-            meta = read_front_matter(os.path.join(full, stem + ".md"))
-            is_start = stem == start
+        for rel in rels:
+            stem = posixpath.basename(rel)
+            subdir = rel.split("/")[0] if "/" in rel else ""
+            src = f"{folder}/{rel}.md"
+            meta = read_front_matter(os.path.join(full, rel + ".md"))
+            is_start = rel == start
             pslug = slugify(stem)
             while pslug in used_slugs:
                 pslug += "-2"
@@ -188,7 +215,7 @@ def discover(docs_dir: str):
                 "is_start": is_start,
                 "slug": pslug,
                 "url": f"{cslug}/" if is_start else f"{cslug}/{pslug}/",
-                "group": None if is_start else _group_for(stem, meta),
+                "group": None if is_start else _group_for(stem, meta, subdir),
                 "download": f"downloads/{cslug}/{pslug}.md",
             }
             PAGES[src] = page
@@ -214,7 +241,7 @@ def build_nav() -> list:
             if p["is_start"]:
                 continue
             groups.setdefault(p["group"], []).append({p["stem"]: p["src"]})
-        children = [f"{course['folder']}/{course['start']}.md"]
+        children = [f"{course['folder']}/{course['start']}.md"]  # start — путь внутри курса
         for name in sorted(groups, key=lambda g: _group_rank(g, course["sections"])):
             children.append({name: groups[name]})
         nav.append({course["title"]: children})
@@ -301,7 +328,7 @@ def _icon(name: str) -> str:
 def _course_cards(from_url: str) -> str:
     items = []
     for c in sorted(COURSES.values(), key=lambda c: (c["order"], natural_key(c["title"]))):
-        count_txt = " · ".join(f"{n} {_plural(n, *COUNT_WORDS[w])}" for w, n in sorted(c["counts"].items(), key=lambda kv: "проект" in kv[0] or "project" in kv[0]))
+        count_txt = c["stats"] or " · ".join(f"{n} {_plural(n, *COUNT_WORDS[w])}" for w, n in sorted(c["counts"].items(), key=lambda kv: "проект" in kv[0] or "project" in kv[0]))
         if not count_txt:
             n = len(c["pages"])
             count_txt = f"{n} {_plural(n, 'страница', 'страницы', 'страниц')}"
@@ -467,7 +494,6 @@ def _convert_callouts(md: str) -> str:
 
 
 _WIKI_RE = re.compile(r"(!?)\[\[([^\]\|#]*)(#[^\]\|]*)?(?:\|([^\]]*))?\]\]")
-_IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp")
 
 
 def _convert_links(md: str, info: dict, page_url: str) -> str:
@@ -481,8 +507,10 @@ def _convert_links(md: str, info: dict, page_url: str) -> str:
         anchor = (anchor or "")[1:]
         low = target.lower()
         if embed and low.endswith(_IMG_EXT):
-            path = posixpath.join(info["course"], target) if "/" not in target else target
-            return f"![{alias or ''}]({_rel(page_url, path)})"
+            path = ASSETS.get(posixpath.basename(target).lower())
+            if not path:
+                return f"*{alias or target}*"
+            return f"![{alias or ''}](<{posixpath.relpath(path, posixpath.dirname(info['src']))}>)"
         if embed and (low.endswith(tuple(HIDDEN_EXT))):
             return "\n" + OBSIDIAN_ONLY_NOTE
         if not target and anchor:  # [[#Заголовок]] на этой же странице
@@ -564,6 +592,10 @@ def _fix_blocks(md: str) -> str:
             prev_kind = "list"
             continue
 
+        if stack and indent > 0:
+            # абзац с отступом относится к ближайшему пункту, у которого маркер левее
+            while len(stack) > 1 and indent <= stack[-1][0]:
+                stack.pop()
         if stack and indent > stack[-1][0]:
             # продолжение пункта списка (текст или код внутри пункта)
             target = 4 * stack[-1][2] + 4
